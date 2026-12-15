@@ -38,6 +38,11 @@ namespace rog_map {
         typedef std::shared_ptr<ProbMap> Ptr;
 
         ProbMap() = default;
+
+        /// ProbMap owns the configuration that is shared with the derived
+        /// ROGMap class, so it has to be constructed with the node to load it.
+        explicit ProbMap(const rclcpp::Node::SharedPtr &nh) : cfg_(nh) {}
+
         ~ProbMap() = default;
 
         void initProbMap();

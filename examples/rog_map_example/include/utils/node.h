@@ -21,9 +21,12 @@ OF SUCH DAMAGE.
 #ifndef _NODE_H_
 #define _NODE_H_
 
-#include <ros/ros.h>
 #include <Eigen/Eigen>
+#include <cfloat>
+#include <cstddef>
+#include <list>
 #include <utility>
+#include <vector>
 
 using std::vector;
 

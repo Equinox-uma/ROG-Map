@@ -1,65 +1,27 @@
 #ifndef ROG_RRT_CONFIG_HPP
 #define ROG_RRT_CONFIG_HPP
 
-#include <ros/ros.h>
+#include <rog_map/rog_map.h>
+#include <utils/param_loader.hpp>
+
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
 namespace rog_rrt {
     using std::string;
     using std::vector;
+    using Vec3f = Eigen::Vector3d;
     typedef pcl::PointXYZINormal PclPoint;
     typedef pcl::PointCloud<PclPoint> PointCloud;
-    using Vec3f = Eigen::Vector3d;
 
+    /**
+     * RRT* parameters. In ROS2 they live in the node's parameter namespace
+     * "rrt_star", i.e. the ROS1 parameter "rrt_star/steer_length" becomes
+     * "rrt_star.steer_length".
+     */
     class Config {
     private:
-        ros::NodeHandle nh_;
-
-        template<class T>
-        bool LoadParam(string param_name, T &param_value, T default_value = T{}, bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                std::cout << param_value << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                std::cout << param_value << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
-
-        template<class T>
-        bool LoadParam(string param_name, vector<T> &param_value, vector<T> default_value = vector<T>{},
-                       bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
+        rog_map::ParamLoader param_loader_;
 
     public:
         double steer_length;
@@ -73,30 +35,35 @@ namespace rog_rrt {
         Vec3f example_start;
         Vec3f example_goal;
 
-        Config(const ros::NodeHandle & nh) : nh_(nh){
-            LoadParam("rrt_star/visualize_process_en", visualize_process_en, false);
-            LoadParam("rrt_star/steer_length", steer_length, 0.5);
-            LoadParam("rrt_star/search_radius", search_radius, 0.5);
-            LoadParam("rrt_star/max_tree_node_nums", max_tree_node_nums, 10000);
-            LoadParam("rrt_star/use_informed_sampling", use_informed_sampling, false);
-            LoadParam("rrt_star/use_GUILD_sampling", use_GUILD_sampling, false);
+        Config(const rclcpp::Node::SharedPtr &nh)
+                : param_loader_(nh, "rrt_star"),
+                  steer_length(0.5), search_radius(0.5), search_time(1.0),
+                  max_tree_node_nums(10000),
+                  use_informed_sampling(false), use_GUILD_sampling(false),
+                  visualize_process_en(false),
+                  example_start(-10.0, -10.0, 1.0), example_goal(10.0, 10.0, 1.0) {
+            param_loader_.load("visualize_process_en", visualize_process_en, false);
+            param_loader_.load("steer_length", steer_length, 0.5);
+            param_loader_.load("search_radius", search_radius, 0.5);
+            param_loader_.load("max_tree_node_nums", max_tree_node_nums, 10000);
+            param_loader_.load("use_informed_sampling", use_informed_sampling, false);
+            param_loader_.load("use_GUILD_sampling", use_GUILD_sampling, false);
 
             vector<double> tmp;
-            LoadParam("rrt_star/example_start",tmp,tmp);
-            if(tmp.size() == 3) {
+            tmp = {example_start(0), example_start(1), example_start(2)};
+            param_loader_.load("example_start", tmp, tmp);
+            if (tmp.size() == 3) {
                 example_start = Vec3f(tmp[0], tmp[1], tmp[2]);
                 tmp.clear();
             }
-            LoadParam("rrt_star/example_goal",tmp,tmp);
-            if(tmp.size() == 3) {
+            tmp = {example_goal(0), example_goal(1), example_goal(2)};
+            param_loader_.load("example_goal", tmp, tmp);
+            if (tmp.size() == 3) {
                 example_goal = Vec3f(tmp[0], tmp[1], tmp[2]);
                 tmp.clear();
             }
         }
-
     };
-
-
 }
 
 #endif

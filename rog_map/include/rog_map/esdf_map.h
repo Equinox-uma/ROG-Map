@@ -24,8 +24,8 @@
 #pragma once
 
 #include <rog_map/rog_map_core/counter_map.h>
-#include <sensor_msgs/PointCloud2.h>
-#include <visualization_msgs/MarkerArray.h>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 //#define ESDF_MAP_DEBUG
 
@@ -70,22 +70,22 @@ namespace rog_map {
         void visEDTGrad(const Vec3f &box_min_d,
                         const Vec3f &box_max_d,
                         const double &visualize_z,
-                        visualization_msgs::MarkerArray &mk_arr);
+                        visualization_msgs::msg::MarkerArray &mk_arr);
 
         /*Only for visualize */
         void getESDFOccPC2(const Vec3f &box_min_d,
                            const Vec3f &box_max_d,
-                           sensor_msgs::PointCloud2 &pc2);
+                           sensor_msgs::msg::PointCloud2 &pc2);
 
         void getPositiveESDFPC2(const Vec3f &box_min_d,
                                 const Vec3f &box_max_d,
                                 const double &visualize_z,
-                                sensor_msgs::PointCloud2 &pc2);
+                                sensor_msgs::msg::PointCloud2 &pc2);
 
         void getNegativeESDFPC2(const Vec3f &box_min_d,
                                 const Vec3f &box_max_d,
                                 const double &visualize_z,
-                                sensor_msgs::PointCloud2 &pc2) ;
+                                sensor_msgs::msg::PointCloud2 &pc2) ;
 
     private:
 

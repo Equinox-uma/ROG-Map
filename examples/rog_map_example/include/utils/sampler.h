@@ -21,7 +21,6 @@ OF SUCH DAMAGE.
 #ifndef _BIAS_SAMPLER_
 #define _BIAS_SAMPLER_
 
-#include <ros/ros.h>
 #include <Eigen/Eigen>
 #include <random>
 

@@ -6,3 +6,9 @@
 **.bag
 **/.catkin_workspace
 **.csv
+**/build
+**/install
+**/log
+.vscode
+node_modules
+package*

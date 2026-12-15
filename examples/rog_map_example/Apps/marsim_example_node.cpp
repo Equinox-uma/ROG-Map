@@ -1,9 +1,13 @@
 #include "rog_map/rog_map.h"
 
+#include <rclcpp/rclcpp.hpp>
 
-int main(int argc, char** argv) {
-    ros::init(argc, argv, "rm_node");
-    ros::NodeHandle nh("~");
+#include <memory>
+#include <thread>
+
+int main(int argc, char **argv) {
+    rclcpp::init(argc, argv);
+    auto nh = std::make_shared<rclcpp::Node>("marsim_example_node");
 
     pcl::console::setVerbosityLevel(pcl::console::L_ALWAYS);
 
@@ -11,11 +15,11 @@ int main(int argc, char** argv) {
     rog_map::ROGMap::Ptr rog_map_ptr = std::make_shared<rog_map::ROGMap>(nh);
 
     /* Publisher and subcriber */
-    ros::AsyncSpinner spinner(0);
-    spinner.start();
-    ros::Duration(1.0).sleep();
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
+    executor.add_node(nh);
+    std::thread spinner([&executor]() { executor.spin(); });
 
-
-    ros::waitForShutdown();
+    spinner.join();
+    rclcpp::shutdown();
     return 0;
 }

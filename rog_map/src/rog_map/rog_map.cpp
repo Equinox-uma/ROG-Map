@@ -23,30 +23,53 @@
 
 #include "rog_map/rog_map.h"
 
+#include <pcl/io/pcd_io.h>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+
 using namespace rog_map;
 
-ROGMap::ROGMap(const ros::NodeHandle& nh) :nh_(nh) {
+namespace {
+    /// Seconds since the epoch, using the same clock as the node (ROS time by default).
+    inline double nowSec(const rclcpp::Node::SharedPtr &nh) {
+        return nh->now().seconds();
+    }
+}
 
-    cfg_ = rog_map::Config(nh);
+ROGMap::ROGMap(const rclcpp::Node::SharedPtr &nh) : ProbMap(nh), nh_(nh) {
     initProbMap();
 
     map_info_log_file_.open(DEBUG_FILE_DIR("rm_info_log.csv"), std::ios::out | std::ios::trunc);
     time_log_file_.open(DEBUG_FILE_DIR("rm_performance_log.csv"), std::ios::out | std::ios::trunc);
 
-    vm_.vizcfg.use_body_center = true;
-    vm_.vizcfg.box_min = -cfg_.visualization_range / 2;
-    vm_.vizcfg.box_max = cfg_.visualization_range / 2;
+    /// Create the two callback groups before anything that uses them.
+    cb_group_map_ = nh_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    cb_group_viz_ = nh_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
-    vm_.vizcfg.callback_func = boost::bind(&ROGMap::VizCfgCallback, this, _1, _2);
-    vm_.vizcfg.vizcfgserver.setCallback(vm_.vizcfg.callback_func);
+    tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(nh_);
+
+    /// Visualization box, changed at runtime through ROS2 parameters
+    /// (the ROS2 equivalent of the ROS1 dynamic_reconfigure server).
+    ParamLoader viz_param_loader(nh_, "rog_map.visualization");
+    vm_.vizcfg.use_body_center = viz_param_loader.declareAndGet<bool>("use_body_center", false);
+    vm_.vizcfg.box_min = Vec3f(viz_param_loader.declareAndGet<double>("x_lower_bound", -50.0),
+                               viz_param_loader.declareAndGet<double>("y_lower_bound", -50.0),
+                               viz_param_loader.declareAndGet<double>("z_lower_bound", -5.0));
+    vm_.vizcfg.box_max = Vec3f(viz_param_loader.declareAndGet<double>("x_upper_bound", 50.0),
+                               viz_param_loader.declareAndGet<double>("y_upper_bound", 50.0),
+                               viz_param_loader.declareAndGet<double>("z_upper_bound", 5.0));
+
+    vm_.param_cb_handle = nh_->add_on_set_parameters_callback(
+            std::bind(&ROGMap::onVizParametersChanged, this, std::placeholders::_1));
 
     robot_state_.p = cfg_.fix_map_origin;
 
     if (cfg_.map_sliding_en) {
         mapSliding(Vec3f(0, 0, 0));
         inf_map_->mapSliding(Vec3f(0, 0, 0));
-    }
-    else {
+    } else {
         /// if disable map sliding, fix map origin to (0,0,0)
         /// update the local map bound as
         local_map_bound_min_d_ = -cfg_.half_map_size_d + cfg_.fix_map_origin;
@@ -59,32 +82,43 @@ ROGMap::ROGMap(const ros::NodeHandle& nh) :nh_(nh) {
 
     /// Initialize visualization module
     if (cfg_.visualization_en) {
-        vm_.occ_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/occ", 1);
-        vm_.unknown_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/unk", 1);
-        vm_.occ_inf_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/inf_occ", 1);
-        vm_.unknown_inf_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/inf_unk", 1);
+        vm_.occ_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/occ", 1);
+        vm_.unknown_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/unk", 1);
+        vm_.occ_inf_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/inf_occ", 1);
+        vm_.unknown_inf_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/inf_unk", 1);
 
         if (cfg_.frontier_extraction_en) {
-            vm_.frontier_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/frontier", 1);
+            vm_.frontier_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/frontier", 1);
         }
 
         if (cfg_.esdf_en) {
-            vm_.esdf_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/esdf", 1);
-            vm_.esdf_neg_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/esdf/neg", 1);
-            vm_.esdf_occ_pub = nh_.advertise<sensor_msgs::PointCloud2>("rog_map/esdf/occ", 1);
+            vm_.esdf_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/esdf", 1);
+            vm_.esdf_neg_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/esdf/neg", 1);
+            vm_.esdf_occ_pub = nh_->create_publisher<sensor_msgs::msg::PointCloud2>("rog_map/esdf/occ", 1);
         }
 
         if (cfg_.viz_time_rate > 0) {
-            vm_.viz_timer = nh_.createTimer(ros::Duration(1.0 / cfg_.viz_time_rate), &ROGMap::vizCallback,
-                                            this);
+            const auto period = std::chrono::duration<double>(1.0 / cfg_.viz_time_rate);
+            vm_.viz_timer = nh_->create_wall_timer(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(period),
+                    std::bind(&ROGMap::vizCallback, this), cb_group_viz_);
         }
     }
-    vm_.mkr_arr_pub = nh_.advertise<visualization_msgs::MarkerArray>("rog_map/map_bound", 1);
+    vm_.mkr_arr_pub = nh_->create_publisher<visualization_msgs::msg::MarkerArray>("rog_map/map_bound", 1);
 
     if (cfg_.ros_callback_en) {
-        rc_.odom_sub = nh_.subscribe(cfg_.odom_topic, 1, &ROGMap::odomCallback, this);
-        rc_.cloud_sub = nh_.subscribe(cfg_.cloud_topic, 1, &ROGMap::cloudCallback, this);
-        rc_.update_timer = nh_.createTimer(ros::Duration(0.001), &ROGMap::updateCallback, this);
+        rclcpp::SubscriptionOptions sub_options;
+        sub_options.callback_group = cb_group_map_;
+        rc_.odom_sub = nh_->create_subscription<nav_msgs::msg::Odometry>(
+                cfg_.odom_topic, 1,
+                std::bind(&ROGMap::odomCallback, this, std::placeholders::_1),
+                sub_options);
+        rc_.cloud_sub = nh_->create_subscription<sensor_msgs::msg::PointCloud2>(
+                cfg_.cloud_topic, 1,
+                std::bind(&ROGMap::cloudCallback, this, std::placeholders::_1),
+                sub_options);
+        rc_.update_timer = nh_->create_wall_timer(
+                std::chrono::milliseconds(1), std::bind(&ROGMap::updateCallback, this), cb_group_map_);
     }
 
     writeMapInfoToLog(map_info_log_file_);
@@ -114,17 +148,16 @@ ROGMap::ROGMap(const ros::NodeHandle& nh) :nh_(nh) {
     }
 }
 
-bool ROGMap::isLineFree(const rog_map::Vec3f& start_pt, const rog_map::Vec3f& end_pt,
-                        const bool& use_inf_map, const bool& use_unk_as_occ) const {
-    if(start_pt.array().isNaN().any() || end_pt.array().isNaN().any() ) {
-        cout<<RED<<" -- [ROGMap] Call isLineFree with NaN in start or end pt, return false."<<RESET<<endl;
+bool ROGMap::isLineFree(const rog_map::Vec3f &start_pt, const rog_map::Vec3f &end_pt,
+                        const bool &use_inf_map, const bool &use_unk_as_occ) const {
+    if (start_pt.array().isNaN().any() || end_pt.array().isNaN().any()) {
+        cout << RED << " -- [ROGMap] Call isLineFree with NaN in start or end pt, return false." << RESET << endl;
         return false;
     }
     raycaster::RayCaster raycaster;
     if (use_inf_map) {
         raycaster.setResolution(cfg_.inflation_resolution);
-    }
-    else {
+    } else {
         raycaster.setResolution(cfg_.resolution);
     }
     Vec3f ray_pt;
@@ -136,20 +169,17 @@ bool ROGMap::isLineFree(const rog_map::Vec3f& start_pt, const rog_map::Vec3f& en
                 if (isOccupiedInflate(ray_pt)) {
                     return false;
                 }
-            }
-            else {
+            } else {
                 if (isOccupied(ray_pt)) {
                     return false;
                 }
             }
-        }
-        else {
+        } else {
             // only allow known free
             if (use_inf_map) {
                 if ((isUnknownInflate(ray_pt) || isOccupiedInflate(ray_pt)))
                     return false;
-            }
-            else {
+            } else {
                 if (!isKnownFree(ray_pt)) {
                     return false;
                 }
@@ -159,8 +189,8 @@ bool ROGMap::isLineFree(const rog_map::Vec3f& start_pt, const rog_map::Vec3f& en
     return true;
 }
 
-bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const double& max_dis,
-                        const vec_Vec3i& neighbor_list) const {
+bool ROGMap::isLineFree(const Vec3f &start_pt, const Vec3f &end_pt, const double &max_dis,
+                        const vec_Vec3i &neighbor_list) const {
     raycaster::RayCaster raycaster;
     raycaster.setResolution(cfg_.resolution);
     Vec3f ray_pt;
@@ -174,11 +204,10 @@ bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const double
             if (isOccupied(ray_pt)) {
                 return false;
             }
-        }
-        else {
+        } else {
             Vec3i ray_pt_id_g;
             posToGlobalIndex(ray_pt, ray_pt_id_g);
-            for (const auto& nei : neighbor_list) {
+            for (const auto &nei: neighbor_list) {
                 Vec3i shift_tmp = ray_pt_id_g + nei;
                 if (isOccupied(shift_tmp)) {
                     return false;
@@ -189,8 +218,8 @@ bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, const double
     return true;
 }
 
-bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, Vec3f& free_local_goal, const double& max_dis,
-                        const vec_Vec3i& neighbor_list) const {
+bool ROGMap::isLineFree(const Vec3f &start_pt, const Vec3f &end_pt, Vec3f &free_local_goal,
+                        const double &max_dis, const vec_Vec3i &neighbor_list) const {
     raycaster::RayCaster raycaster;
     raycaster.setResolution(cfg_.resolution);
     Vec3f ray_pt;
@@ -206,11 +235,10 @@ bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, Vec3f& free_
             if (isOccupied(ray_pt)) {
                 return false;
             }
-        }
-        else {
+        } else {
             Vec3i ray_pt_id_g;
             posToGlobalIndex(ray_pt, ray_pt_id_g);
-            for (const auto& nei : neighbor_list) {
+            for (const auto &nei: neighbor_list) {
                 Vec3i shift_tmp = ray_pt_id_g + nei;
                 if (isOccupied(shift_tmp)) {
                     return false;
@@ -222,11 +250,11 @@ bool ROGMap::isLineFree(const Vec3f& start_pt, const Vec3f& end_pt, Vec3f& free_
     return true;
 }
 
-void ROGMap::updateMap(const PointCloud& cloud, const Pose& pose) {
+void ROGMap::updateMap(const PointCloud &cloud, const Pose &pose) {
     TimeConsuming ssss("sss", false);
     if (cfg_.ros_callback_en) {
         std::cout << RED << "ROS callback is enabled, can not insert map from updateMap API." << RESET
-            << std::endl;
+                  << std::endl;
         return;
     }
 
@@ -249,28 +277,26 @@ RobotState ROGMap::getRobotState() const {
     return robot_state_;
 }
 
-void ROGMap::updateRobotState(const Pose& pose) {
+void ROGMap::updateRobotState(const Pose &pose) {
     robot_state_.p = pose.first;
     robot_state_.q = pose.second;
-    robot_state_.rcv_time = ros::Time::now().toSec();
+    robot_state_.rcv_time = nowSec(nh_);
     robot_state_.rcv = true;
     robot_state_.yaw = get_yaw_from_quaternion<double>(pose.second);
     updateLocalBox(pose.first);
 }
 
 
-void ROGMap::odomCallback(const nav_msgs::OdometryConstPtr& odom_msg) {
+void ROGMap::odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &odom_msg) {
     updateRobotState(std::make_pair(
-        Vec3f(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y,
-              odom_msg->pose.pose.position.z),
-        Quatf(odom_msg->pose.pose.orientation.w, odom_msg->pose.pose.orientation.x,
-              odom_msg->pose.pose.orientation.y, odom_msg->pose.pose.orientation.z)));
+            Vec3f(odom_msg->pose.pose.position.x, odom_msg->pose.pose.position.y,
+                  odom_msg->pose.pose.position.z),
+            Quatf(odom_msg->pose.pose.orientation.w, odom_msg->pose.pose.orientation.x,
+                  odom_msg->pose.pose.orientation.y, odom_msg->pose.pose.orientation.z)));
 
-
-    static tf2_ros::TransformBroadcaster br_map_ego;
-    geometry_msgs::TransformStamped transformStamped;
-    transformStamped.header.stamp = ros::Time::now();
-    transformStamped.header.frame_id = "world";
+    geometry_msgs::msg::TransformStamped transformStamped;
+    transformStamped.header.stamp = nh_->now();
+    transformStamped.header.frame_id = cfg_.frame_id;
     transformStamped.child_frame_id = "drone";
     transformStamped.transform.translation.x = odom_msg->pose.pose.position.x;
     transformStamped.transform.translation.y = odom_msg->pose.pose.position.y;
@@ -279,14 +305,14 @@ void ROGMap::odomCallback(const nav_msgs::OdometryConstPtr& odom_msg) {
     transformStamped.transform.rotation.y = odom_msg->pose.pose.orientation.y;
     transformStamped.transform.rotation.z = odom_msg->pose.pose.orientation.z;
     transformStamped.transform.rotation.w = odom_msg->pose.pose.orientation.w;
-    br_map_ego.sendTransform(transformStamped);
+    tf_broadcaster_->sendTransform(transformStamped);
 }
 
-void ROGMap::cloudCallback(const sensor_msgs::PointCloud2ConstPtr& cloud_msg) {
+void ROGMap::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg) {
     if (!robot_state_.rcv) {
         return;
     }
-    double cbk_t = ros::Time::now().toSec();
+    double cbk_t = nowSec(nh_);
     if (cbk_t - robot_state_.rcv_time > cfg_.odom_timeout) {
         std::cout << YELLOW << " -- [ROS] Odom timeout, skip cloud callback." << RESET << std::endl;
         return;
@@ -301,10 +327,10 @@ void ROGMap::cloudCallback(const sensor_msgs::PointCloud2ConstPtr& cloud_msg) {
     rc_.updete_lock.unlock();
 }
 
-void ROGMap::updateCallback(const ros::TimerEvent& event) {
+void ROGMap::updateCallback() {
     if (map_empty_) {
-        static double last_print_t = ros::Time::now().toSec();
-        double cur_t = ros::Time::now().toSec();
+        static double last_print_t = nowSec(nh_);
+        double cur_t = nowSec(nh_);
         if (cfg_.ros_callback_en && (cur_t - last_print_t > 1.0)) {
             std::cout << YELLOW << " -- [ROG WARN] No point cloud input, check the topic name." << RESET << std::endl;
             last_print_t = cur_t;
@@ -313,11 +339,10 @@ void ROGMap::updateCallback(const ros::TimerEvent& event) {
     }
     if (rc_.unfinished_frame_cnt == 0) {
         return;
-    }
-    else if (rc_.unfinished_frame_cnt > 1) {
+    } else if (rc_.unfinished_frame_cnt > 1) {
         std::cout << RED <<
-            " -- [ROG WARN] Unfinished frame cnt > 1, the map may not work in real-time" << RESET
-            << std::endl;
+                  " -- [ROG WARN] Unfinished frame cnt > 1, the map may not work in real-time" << RESET
+                  << std::endl;
     }
     static PointCloud temp_pc;
     static Pose temp_pose;
@@ -332,7 +357,7 @@ void ROGMap::updateCallback(const ros::TimerEvent& event) {
     writeTimeConsumingToLog(time_log_file_);
 }
 
-void ROGMap::vecEVec3fToPC2(const vec_E<Vec3f>& points, sensor_msgs::PointCloud2& cloud) {
+void ROGMap::vecEVec3fToPC2(const vec_E<Vec3f> &points, sensor_msgs::msg::PointCloud2 &cloud) {
     // 设置header信息
     pcl::PointCloud<pcl::PointXYZ> pcl_cloud;
     pcl_cloud.resize(points.size());
@@ -342,11 +367,11 @@ void ROGMap::vecEVec3fToPC2(const vec_E<Vec3f>& points, sensor_msgs::PointCloud2
         pcl_cloud[i].z = static_cast<float>(points[i][2]);
     }
     pcl::toROSMsg(pcl_cloud, cloud);
-    cloud.header.stamp = ros::Time::now();
-    cloud.header.frame_id = "world";
+    cloud.header.stamp = now();
+    cloud.header.frame_id = cfg_.frame_id;
 }
 
-void ROGMap::vizCallback(const ros::TimerEvent& event) {
+void ROGMap::vizCallback() {
     TimeConsuming ssss("vizCallback", false);
 
     if (!cfg_.visualization_en) {
@@ -357,18 +382,20 @@ void ROGMap::vizCallback(const ros::TimerEvent& event) {
     }
     Vec3f box_min, box_max;
 
-    // if use dynamic reconfigure
+    // if use the interactive visualization box
     if (cfg_.use_dynamic_reconfigure) {
-        box_min = vm_.vizcfg.box_min;
-        box_max = vm_.vizcfg.box_max;
+        {
+            const std::lock_guard<std::mutex> lock(vm_.cfg_mtx);
+            box_min = vm_.vizcfg.box_min;
+            box_max = vm_.vizcfg.box_max;
 
-        // if use body center
-        if (vm_.vizcfg.use_body_center) {
-            box_min += robot_state_.p;
-            box_max += robot_state_.p;
+            // if use body center
+            if (vm_.vizcfg.use_body_center) {
+                box_min += robot_state_.p;
+                box_max += robot_state_.p;
+            }
         }
-    }
-    else {
+    } else {
         box_max = robot_state_.p + cfg_.visualization_range / 2;
         box_min = robot_state_.p - cfg_.visualization_range / 2;
     }
@@ -378,63 +405,64 @@ void ROGMap::vizCallback(const ros::TimerEvent& event) {
         return;
     }
 
-    if (cfg_.pub_unknown_map_en && vm_.unknown_pub.getNumSubscribers() >= 1) {
+    if (cfg_.pub_unknown_map_en && vm_.unknown_pub->get_subscription_count() >= 1) {
         vec_E<Vec3f> unknown_map, inf_unknown_map;
         boxSearch(box_min, box_max, UNKNOWN, unknown_map);
-        sensor_msgs::PointCloud2 cloud_msg;
+        sensor_msgs::msg::PointCloud2 cloud_msg;
         vecEVec3fToPC2(unknown_map, cloud_msg);
-        cloud_msg.header.stamp = ros::Time::now();
-        vm_.unknown_pub.publish(cloud_msg);
-        if (cfg_.unk_inflation_en && vm_.unknown_inf_pub.getNumSubscribers() >= 1) {
+        cloud_msg.header.stamp = now();
+        vm_.unknown_pub->publish(cloud_msg);
+        if (cfg_.unk_inflation_en && vm_.unknown_inf_pub->get_subscription_count() >= 1) {
             boxSearchInflate(box_min, box_max, UNKNOWN, inf_unknown_map);
             vecEVec3fToPC2(inf_unknown_map, cloud_msg);
-            cloud_msg.header.stamp = ros::Time::now();
-            vm_.unknown_inf_pub.publish(cloud_msg);
+            cloud_msg.header.stamp = now();
+            vm_.unknown_inf_pub->publish(cloud_msg);
         }
     }
 
-    if (cfg_.frontier_extraction_en && vm_.frontier_pub.getNumSubscribers() >= 1) {
+    if (cfg_.frontier_extraction_en && vm_.frontier_pub->get_subscription_count() >= 1) {
         vec_E<Vec3f> frontier_map;
         boxSearch(box_min, box_max, FRONTIER, frontier_map);
-        sensor_msgs::PointCloud2 cloud_msg;
+        sensor_msgs::msg::PointCloud2 cloud_msg;
         vecEVec3fToPC2(frontier_map, cloud_msg);
-        cloud_msg.header.stamp = ros::Time::now();
-        vm_.frontier_pub.publish(cloud_msg);
+        cloud_msg.header.stamp = now();
+        vm_.frontier_pub->publish(cloud_msg);
     }
 
     vec_E<Vec3f> occ_map, inf_occ_map;
-    sensor_msgs::PointCloud2 cloud_msg;
-    if (vm_.occ_pub.getNumSubscribers() >= 1) {
+    sensor_msgs::msg::PointCloud2 cloud_msg;
+    if (vm_.occ_pub->get_subscription_count() >= 1) {
         boxSearch(box_min, box_max, OCCUPIED, occ_map);
         vecEVec3fToPC2(occ_map, cloud_msg);
-        vm_.occ_pub.publish(cloud_msg);
+        cloud_msg.header.stamp = now();
+        vm_.occ_pub->publish(cloud_msg);
     }
 
-    if (vm_.occ_inf_pub.getNumSubscribers() >= 1) {
+    if (vm_.occ_inf_pub->get_subscription_count() >= 1) {
         boxSearchInflate(box_min, box_max, OCCUPIED, inf_occ_map);
         vecEVec3fToPC2(inf_occ_map, cloud_msg);
-        cloud_msg.header.stamp = ros::Time::now();
-        vm_.occ_inf_pub.publish(cloud_msg);
+        cloud_msg.header.stamp = now();
+        vm_.occ_inf_pub->publish(cloud_msg);
     }
 
     /* visualize ESDF Map*/
     if (cfg_.esdf_en) {
-        if (vm_.esdf_pub.getNumSubscribers() >= 1) {
+        if (vm_.esdf_pub->get_subscription_count() >= 1) {
             esdf_map_->getPositiveESDFPC2(box_min, box_max, robot_state_.p.z() - 0.5, cloud_msg);
-            cloud_msg.header.stamp = ros::Time::now();
-            vm_.esdf_pub.publish(cloud_msg);
+            cloud_msg.header.stamp = now();
+            vm_.esdf_pub->publish(cloud_msg);
         }
 
-        if (vm_.esdf_neg_pub.getNumSubscribers() >= 1) {
+        if (vm_.esdf_neg_pub->get_subscription_count() >= 1) {
             esdf_map_->getNegativeESDFPC2(box_min, box_max, robot_state_.p.z() - 0.5, cloud_msg);
-            cloud_msg.header.stamp = ros::Time::now();
-            vm_.esdf_neg_pub.publish(cloud_msg);
+            cloud_msg.header.stamp = now();
+            vm_.esdf_neg_pub->publish(cloud_msg);
         }
 
 #ifdef ESDF_MAP_DEBUG
-        esdf_map_->getESDFOccPC2(box_min, box_max,cloud_msg);
-        cloud_msg.header.stamp = ros::Time::now();
-        vm_.esdf_occ_pub.publish(cloud_msg);
+        esdf_map_->getESDFOccPC2(box_min, box_max, cloud_msg);
+        cloud_msg.header.stamp = now();
+        vm_.esdf_occ_pub->publish(cloud_msg);
 #endif
     }
 
@@ -475,16 +503,46 @@ void ROGMap::vizCallback(const ros::TimerEvent& event) {
                              Color::Blue());
     }
 
-    vm_.mkr_arr_pub.publish(vm_.mkr_arr);
-
+    vm_.mkr_arr_pub->publish(vm_.mkr_arr);
 }
 
-void ROGMap::VizCfgCallback(rog_map::VizConfig& config, uint32_t level) {
-    vm_.vizcfg.use_body_center = config.use_body_center;
-    vm_.vizcfg.box_min.x() = config.x_lower_bound;
-    vm_.vizcfg.box_min.y() = config.y_lower_bound;
-    vm_.vizcfg.box_min.z() = config.z_lower_bound;
-    vm_.vizcfg.box_max.x() = config.x_upper_bound;
-    vm_.vizcfg.box_max.y() = config.y_upper_bound;
-    vm_.vizcfg.box_max.z() = config.z_upper_bound;
+rcl_interfaces::msg::SetParametersResult ROGMap::onVizParametersChanged(
+        const std::vector<rclcpp::Parameter> &parameters) {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+    if (!cfg_.use_dynamic_reconfigure) {
+        return result;
+    }
+
+    const string prefix = "rog_map.visualization.";
+    std::lock_guard<std::mutex> lock(vm_.cfg_mtx);
+    for (const auto &param: parameters) {
+        const string &name = param.get_name();
+        if (name.rfind(prefix, 0) != 0) {
+            continue;
+        }
+        const string key = name.substr(prefix.size());
+        try {
+            if (key == "use_body_center") {
+                vm_.vizcfg.use_body_center = param.as_bool();
+            } else if (key == "x_lower_bound") {
+                vm_.vizcfg.box_min.x() = param.as_double();
+            } else if (key == "y_lower_bound") {
+                vm_.vizcfg.box_min.y() = param.as_double();
+            } else if (key == "z_lower_bound") {
+                vm_.vizcfg.box_min.z() = param.as_double();
+            } else if (key == "x_upper_bound") {
+                vm_.vizcfg.box_max.x() = param.as_double();
+            } else if (key == "y_upper_bound") {
+                vm_.vizcfg.box_max.y() = param.as_double();
+            } else if (key == "z_upper_bound") {
+                vm_.vizcfg.box_max.z() = param.as_double();
+            }
+        } catch (const rclcpp::exceptions::InvalidParameterTypeException &e) {
+            result.successful = false;
+            result.reason = e.what();
+            return result;
+        }
+    }
+    return result;
 }

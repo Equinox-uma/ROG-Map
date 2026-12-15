@@ -24,13 +24,19 @@
 #pragma once
 
 #include <rog_map/prob_map.h>
-#include <nav_msgs/Odometry.h>
-#include <sensor_msgs/PointCloud2.h>
+#include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include <utils/common_lib.hpp>
-#include <dynamic_reconfigure/server.h>
-#include <rog_map/VizConfig.h>
 #include <utils/visual_utils.hpp>
+
+#include <rclcpp/rclcpp.hpp>
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace rog_map {
     using namespace std;
@@ -44,7 +50,7 @@ namespace rog_map {
 
         typedef shared_ptr<ROGMap> Ptr;
 
-        ROGMap(const ros::NodeHandle &nh);
+        explicit ROGMap(const rclcpp::Node::SharedPtr &nh);
 
         ~ROGMap() = default;
 
@@ -66,50 +72,64 @@ namespace rog_map {
 
         RobotState getRobotState() const;
 
+        /// Frame id used for the published map/visualization (default "world").
+        const std::string &getFrameId() const { return cfg_.frame_id; }
+
     private:
-        ros::NodeHandle nh_;
+        rclcpp::Node::SharedPtr nh_;
 
         RobotState robot_state_;
 
+        /// Callbacks that touch the map data structure run in this group, they
+        /// must never run concurrently (equivalent to the single threaded ROS1
+        /// spinner used by ROG-Map).
+        rclcpp::CallbackGroup::SharedPtr cb_group_map_;
+        /// Visualization only reads the map, it runs in its own group.
+        rclcpp::CallbackGroup::SharedPtr cb_group_viz_;
+
+        std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+
         struct ROSCallback {
-            ros::Subscriber odom_sub, cloud_sub;
+            rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub;
+            rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub;
             int unfinished_frame_cnt{0};
             Pose pc_pose;
             PointCloud pc;
-            ros::Timer update_timer;
+            rclcpp::TimerBase::SharedPtr update_timer;
             mutex updete_lock;
         } rc_;
 
         struct VisualizeMap {
-            ros::Publisher occ_pub, unknown_pub,
+            rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr occ_pub, unknown_pub,
                     occ_inf_pub, unknown_inf_pub,
-                    mkr_arr_pub, frontier_pub,
+                    frontier_pub,
                     esdf_pub, esdf_neg_pub, esdf_occ_pub;
-            visualization_msgs::MarkerArray mkr_arr;
-            ros::Timer viz_timer;
+            rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr mkr_arr_pub;
+            visualization_msgs::msg::MarkerArray mkr_arr;
+            rclcpp::TimerBase::SharedPtr viz_timer;
             struct VizCfg {
-                dynamic_reconfigure::Server<rog_map::VizConfig> vizcfgserver;
-                dynamic_reconfigure::Server<rog_map::VizConfig>::CallbackType callback_func;
                 bool use_body_center{false};
                 Vec3f box_min, box_max;
             } vizcfg;
+            mutex cfg_mtx;
+            rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle;
         } vm_;
 
         std::ofstream time_log_file_, map_info_log_file_;
 
         void updateRobotState(const Pose &pose);
 
-        void odomCallback(const nav_msgs::OdometryConstPtr &odom_msg);
+        void odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &odom_msg);
 
-        void cloudCallback(const sensor_msgs::PointCloud2ConstPtr &cloud_msg);
+        void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg);
 
-        void updateCallback(const ros::TimerEvent &event);
+        void updateCallback();
 
-        static void vecEVec3fToPC2(const vec_E<Vec3f> &points, sensor_msgs::PointCloud2 &cloud);
+        void vecEVec3fToPC2(const vec_E<Vec3f> &points, sensor_msgs::msg::PointCloud2 &cloud);
 
-        void vizCallback(const ros::TimerEvent &event);
+        void vizCallback();
 
-        void VizCfgCallback(rog_map::VizConfig &config, uint32_t level);
-
+        rcl_interfaces::msg::SetParametersResult onVizParametersChanged(
+                const std::vector<rclcpp::Parameter> &parameters);
     };
 }

@@ -23,21 +23,48 @@
 
 #pragma once
 
-#include <ros/ros.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <vector>
 #include <Eigen/Eigen>
 
 
-#define DEBUG_FILE_DIR(name) (string(string(ROOT_DIR) + "log/"+name))
-#define PCD_FILE_DIR(name) (string(string(ROOT_DIR) + "pcd/"+name))
+#ifndef ROOT_DIR
+#define ROOT_DIR ""
+#endif
+
+namespace rog_map {
+    /**
+     * Resolve a log file under the logging directory and make sure the directory
+     * exists. The directory can be overridden at runtime with the ROG_MAP_LOG_DIR
+     * environment variable; it defaults to <package source>/log.
+     */
+    inline std::string debugFileDir(const std::string &name) {
+        const char *env = std::getenv("ROG_MAP_LOG_DIR");
+        const std::filesystem::path dir = (env != nullptr && std::strlen(env) > 0)
+                                          ? std::filesystem::path(env)
+                                          : std::filesystem::path(std::string(ROOT_DIR) + "log");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return (dir / name).string();
+    }
+
+    inline std::string pcdFileDir(const std::string &name) {
+        return std::string(ROOT_DIR) + "pcd/" + name;
+    }
+}
+
+#define DEBUG_FILE_DIR(name) (rog_map::debugFileDir(name))
+#define PCD_FILE_DIR(name) (rog_map::pcdFileDir(name))
 
 namespace rog_map {
     typedef double decimal_t;
@@ -89,9 +116,6 @@ namespace rog_map {
 
 
 #define SIGN(x) ((x > 0) - (x < 0))
-#define DEBUG_FILE_DIR(name) (string(string(ROOT_DIR) + "log/"+name))
-#define PCD_FILE_DIR(name) (string(string(ROOT_DIR) + "pcd/"+name))
-
     template<typename T>
     std::ostream &operator<<(std::ostream &out, const std::vector<T> &v) {
         out << "[";
@@ -215,4 +239,3 @@ namespace rog_map {
         return false;
     }
 }
-

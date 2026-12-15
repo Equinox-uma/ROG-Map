@@ -23,14 +23,21 @@ OF SUCH DAMAGE.
 #ifndef ROS_VISUALIZATION_UTILS
 #define ROS_VISUALIZATION_UTILS
 
-#include <nav_msgs/Path.h>
+#include <geometry_msgs/msg/point.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <pcl_conversions/pcl_conversions.h>
-#include <ros/ros.h>
-#include <sensor_msgs/PointCloud2.h>
-#include <visualization_msgs/MarkerArray.h>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <Eigen/Geometry>
+#include <chrono>
 #include <iostream>
+#include <string>
+#include <thread>
+#include <typeinfo>
 #include <unordered_map>
 
 namespace visualization {
@@ -54,7 +61,8 @@ namespace visualization {
         ELLIPSOID() {};
     };
 
-    using PublisherMap = std::unordered_map<std::string, ros::Publisher>;
+    /// ROS2 publishers are typed, so the map stores the type-erased base pointer.
+    using PublisherMap = std::unordered_map<std::string, rclcpp::PublisherBase::SharedPtr>;
     using TypeMap = std::unordered_map<std::string, std::string>;
 
     enum Color {
@@ -74,11 +82,26 @@ namespace visualization {
 
     class Visualization {
     private:
-        ros::NodeHandle nh_;
+        rclcpp::Node::SharedPtr nh_;
         PublisherMap publisher_map_;
         TypeMap type_map_;
+        std::string frame_id_{"world"};
 
-        void setMarkerColor(visualization_msgs::Marker& marker,
+        /// Return the typed publisher of `topic`, creating it on first use.
+        template <typename MsgT, typename TopicT>
+        typename rclcpp::Publisher<MsgT>::SharedPtr getPublisher(const TopicT &topic, const std::string &type_name) {
+            auto it = publisher_map_.find(topic);
+            if (it != publisher_map_.end()) {
+                return std::static_pointer_cast<rclcpp::Publisher<MsgT>>(it->second);
+            }
+            auto pub = nh_->create_publisher<MsgT>(topic, 10);
+            publisher_map_[topic] = pub;
+            type_map_[topic] = type_name;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100)); // original waited 0.1 s so RViz can subscribe
+            return pub;
+        }
+
+        void setMarkerColor(visualization_msgs::msg::Marker& marker,
                             Color color = blue,
                             double a = 1) {
             marker.color.a = a;
@@ -146,7 +169,7 @@ namespace visualization {
             }
         }
 
-        void setMarkerColor(visualization_msgs::Marker& marker,
+        void setMarkerColor(visualization_msgs::msg::Marker& marker,
                             double a,
                             double r,
                             double g,
@@ -157,7 +180,7 @@ namespace visualization {
             marker.color.b = b;
         }
 
-        void setMarkerScale(visualization_msgs::Marker& marker,
+        void setMarkerScale(visualization_msgs::msg::Marker& marker,
                             const double& x,
                             const double& y,
                             const double& z) {
@@ -166,7 +189,7 @@ namespace visualization {
             marker.scale.z = z;
         }
 
-        void setMarkerPose(visualization_msgs::Marker& marker,
+        void setMarkerPose(visualization_msgs::msg::Marker& marker,
                            const double& x,
                            const double& y,
                            const double& z) {
@@ -180,7 +203,7 @@ namespace visualization {
         }
 
         template <class ROTATION>
-        void setMarkerPose(visualization_msgs::Marker& marker,
+        void setMarkerPose(visualization_msgs::msg::Marker& marker,
                            const double& x,
                            const double& y,
                            const double& z,
@@ -196,24 +219,42 @@ namespace visualization {
         }
 
     public:
-        Visualization(ros::NodeHandle& nh) : nh_(nh) {}
+        Visualization(const rclcpp::Node::SharedPtr &nh) : nh_(nh) {}
+
+        void setFrameId(const std::string& frame_id) {
+            frame_id_ = frame_id;
+        }
 
         void clearMarker(const string& topic) {
             const auto publisher = publisher_map_.find(topic);
             const auto type = type_map_.find(topic);
-            auto& pub = publisher->second;
-            if (publisher != publisher_map_.end() && type != type_map_.end()) {
-                if (type->second == "MarkerArray") {
-                    visualization_msgs::MarkerArray mkr;
-                    mkr.markers.resize(1);
-                    mkr.markers[0].type = visualization_msgs::Marker::DELETEALL;
-                    pub.publish(mkr);
+            if (publisher == publisher_map_.end() || type == type_map_.end() || !publisher->second) {
+                return;
+            }
+            if (type->second == "MarkerArray") {
+                auto pub = std::static_pointer_cast<rclcpp::Publisher<visualization_msgs::msg::MarkerArray>>(
+                        publisher->second);
+                if (!pub) {
+                    return;
                 }
-                else if ("Marker") {
-                    visualization_msgs::Marker mkr;
-                    mkr.action = visualization_msgs::Marker::DELETEALL;
-                    pub.publish(mkr);
+                visualization_msgs::msg::MarkerArray mkr;
+                mkr.markers.resize(1);
+                mkr.markers[0].header.frame_id = frame_id_;
+                mkr.markers[0].header.stamp = nh_->now();
+                mkr.markers[0].action = visualization_msgs::msg::Marker::DELETEALL;
+                pub->publish(mkr);
+            }
+            else if (type->second == "Marker") {
+                auto pub = std::static_pointer_cast<rclcpp::Publisher<visualization_msgs::msg::Marker>>(
+                        publisher->second);
+                if (!pub) {
+                    return;
                 }
+                visualization_msgs::msg::Marker mkr;
+                mkr.header.frame_id = frame_id_;
+                mkr.header.stamp = nh_->now();
+                mkr.action = visualization_msgs::msg::Marker::DELETEALL;
+                pub->publish(mkr);
             }
         }
 
@@ -224,67 +265,49 @@ namespace visualization {
                               const Color color = blue,
                               const double a = 1,
                               const int idx = 0) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub = nh_.advertise<visualization_msgs::Marker>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "Marker";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker marker;
-            marker.header.frame_id = "world";
-            marker.type = visualization_msgs::Marker::SPHERE;
-            marker.action = visualization_msgs::Marker::ADD;
+            auto pub = getPublisher<visualization_msgs::msg::Marker>(topic, "Marker");
+            visualization_msgs::msg::Marker marker;
+            marker.header.frame_id = frame_id_;
+            marker.type = visualization_msgs::msg::Marker::SPHERE;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             marker.id = idx;
             setMarkerColor(marker, color, a);
             setMarkerScale(marker, 2 * r, 2 * r, 2 * r);
             setMarkerPose(marker, c[0], c[1], c[2]);
-            marker.header.stamp = ros::Time::now();
-            publisher_map_[topic].publish(marker);
+            marker.header.stamp = nh_->now();
+            pub->publish(marker);
         }
 
         template <class PC, class TOPIC>
         void visualize_pointcloud(const PC& pc, const TOPIC& topic) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub = nh_.advertise<sensor_msgs::PointCloud2>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "PointCloud2";
-                ros::Duration(0.1).sleep();
-            }
+            auto pub = getPublisher<sensor_msgs::msg::PointCloud2>(topic, "PointCloud2");
             pcl::PointCloud<pcl::PointXYZ> point_cloud;
-            sensor_msgs::PointCloud2 point_cloud_msg;
+            sensor_msgs::msg::PointCloud2 point_cloud_msg;
             point_cloud.reserve(pc.size());
             for (const auto& pt : pc) {
                 point_cloud.points.emplace_back(pt[0], pt[1], pt[2]);
             }
             pcl::toROSMsg(point_cloud, point_cloud_msg);
-            point_cloud_msg.header.frame_id = "world";
-            point_cloud_msg.header.stamp = ros::Time::now();
-            publisher_map_[topic].publish(point_cloud_msg);
+            point_cloud_msg.header.frame_id = frame_id_;
+            point_cloud_msg.header.stamp = nh_->now();
+            pub->publish(point_cloud_msg);
         }
 
         template <class PATH, class TOPIC>
         void visualize_path(const PATH& path, const TOPIC& topic) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub = nh_.advertise<nav_msgs::Path>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "Path";
-                ros::Duration(0.1).sleep();
-            }
-            nav_msgs::Path path_msg;
-            geometry_msgs::PoseStamped tmpPose;
-            tmpPose.header.frame_id = "world";
+            auto pub = getPublisher<nav_msgs::msg::Path>(topic, "Path");
+            nav_msgs::msg::Path path_msg;
+            geometry_msgs::msg::PoseStamped tmpPose;
+            tmpPose.header.frame_id = frame_id_;
             for (const auto& pt : path) {
                 tmpPose.pose.position.x = pt[0];
                 tmpPose.pose.position.y = pt[1];
                 tmpPose.pose.position.z = pt[2];
                 path_msg.poses.push_back(tmpPose);
             }
-            path_msg.header.frame_id = "world";
-            path_msg.header.stamp = ros::Time::now();
-            publisher_map_[topic].publish(path_msg);
+            path_msg.header.frame_id = frame_id_;
+            path_msg.header.stamp = nh_->now();
+            pub->publish(path_msg);
         }
 
         template <class BALLS, class TOPIC>
@@ -292,25 +315,18 @@ namespace visualization {
                              const TOPIC& topic,
                              const Color color = blue,
                              const double a = 0.2) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker marker;
-            marker.header.frame_id = "world";
-            marker.type = visualization_msgs::Marker::SPHERE;
-            marker.action = visualization_msgs::Marker::ADD;
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker marker;
+            marker.header.frame_id = frame_id_;
+            marker.type = visualization_msgs::msg::Marker::SPHERE;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             marker.id = 0;
             setMarkerColor(marker, color, a);
-            visualization_msgs::MarkerArray marker_array;
+            visualization_msgs::msg::MarkerArray marker_array;
             marker_array.markers.reserve(balls.size() + 1);
-            marker.action = visualization_msgs::Marker::DELETEALL;
+            marker.action = visualization_msgs::msg::Marker::DELETEALL;
             marker_array.markers.push_back(marker);
-            marker.action = visualization_msgs::Marker::ADD;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             for (const auto& ball : balls) {
                 setMarkerPose(marker, ball.center[0], ball.center[1], ball.center[2]);
                 auto d = 2 * ball.radius;
@@ -318,7 +334,7 @@ namespace visualization {
                 marker_array.markers.push_back(marker);
                 marker.id++;
             }
-            publisher_map_[topic].publish(marker_array);
+            pub->publish(marker_array);
         }
 
         template <class ELLIPSOIDS, class TOPIC>
@@ -326,32 +342,25 @@ namespace visualization {
                                   const TOPIC& topic,
                                   const Color color = blue,
                                   const double a = 0.2) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker marker;
-            marker.header.frame_id = "world";
-            marker.type = visualization_msgs::Marker::SPHERE;
-            marker.action = visualization_msgs::Marker::ADD;
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker marker;
+            marker.header.frame_id = frame_id_;
+            marker.type = visualization_msgs::msg::Marker::SPHERE;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             marker.id = 0;
             setMarkerColor(marker, color, a);
-            visualization_msgs::MarkerArray marker_array;
+            visualization_msgs::msg::MarkerArray marker_array;
             marker_array.markers.reserve(ellipsoids.size() + 1);
-            marker.action = visualization_msgs::Marker::DELETEALL;
+            marker.action = visualization_msgs::msg::Marker::DELETEALL;
             marker_array.markers.push_back(marker);
-            marker.action = visualization_msgs::Marker::ADD;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             for (const auto& e : ellipsoids) {
                 setMarkerPose(marker, e.c[0], e.c[1], e.c[2], e.R);
                 setMarkerScale(marker, 2 * e.rx, 2 * e.ry, 2 * e.rz);
                 marker_array.markers.push_back(marker);
                 marker.id++;
             }
-            publisher_map_[topic].publish(marker_array);
+            pub->publish(marker_array);
         }
 
         template <class PAIRLINE, class TOPIC>
@@ -359,17 +368,11 @@ namespace visualization {
         void visualize_pairline(const PAIRLINE& pairline, const TOPIC& topic, const Color& color = green,
                                 double scale = 0.1,
                                 int id = 0) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub = nh_.advertise<visualization_msgs::Marker>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "Marker";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker marker;
-            marker.header.frame_id = "world";
-            marker.type = visualization_msgs::Marker::LINE_LIST;
-            marker.action = visualization_msgs::Marker::ADD;
+            auto pub = getPublisher<visualization_msgs::msg::Marker>(topic, "Marker");
+            visualization_msgs::msg::Marker marker;
+            marker.header.frame_id = frame_id_;
+            marker.type = visualization_msgs::msg::Marker::LINE_LIST;
+            marker.action = visualization_msgs::msg::Marker::ADD;
             marker.id = id;
             setMarkerPose(marker, 0, 0, 0);
             setMarkerColor(marker, color, 1);
@@ -383,32 +386,27 @@ namespace visualization {
                 marker.points[2 * i + 1].y = pairline[i].second[1];
                 marker.points[2 * i + 1].z = pairline[i].second[2];
             }
-            publisher_map_[topic].publish(marker);
+            marker.header.stamp = nh_->now();
+            pub->publish(marker);
         }
 
         template <class ARROWS, class TOPIC>
         // ARROWS: pair<Vector3d, Vector3d>
         void visualize_arrows(const ARROWS& arrows, const TOPIC& topic, const Color& color) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker clear_previous_msg;
-            clear_previous_msg.action = visualization_msgs::Marker::DELETEALL;
-            visualization_msgs::Marker arrow_msg;
-            arrow_msg.type = visualization_msgs::Marker::ARROW;
-            arrow_msg.action = visualization_msgs::Marker::ADD;
-            arrow_msg.header.frame_id = "world";
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker clear_previous_msg;
+            clear_previous_msg.header.frame_id = frame_id_;
+            clear_previous_msg.action = visualization_msgs::msg::Marker::DELETEALL;
+            visualization_msgs::msg::Marker arrow_msg;
+            arrow_msg.type = visualization_msgs::msg::Marker::ARROW;
+            arrow_msg.action = visualization_msgs::msg::Marker::ADD;
+            arrow_msg.header.frame_id = frame_id_;
             arrow_msg.id = 0;
             arrow_msg.points.resize(2);
             setMarkerPose(arrow_msg, 0, 0, 0);
             setMarkerScale(arrow_msg, 0.4, 0.7, 0);
             setMarkerColor(arrow_msg, color, 0.7);
-            visualization_msgs::MarkerArray arrow_list_msg;
+            visualization_msgs::msg::MarkerArray arrow_list_msg;
             arrow_list_msg.markers.reserve(1 + arrows.size());
             arrow_list_msg.markers.push_back(clear_previous_msg);
             for (const auto& arrow : arrows) {
@@ -421,24 +419,18 @@ namespace visualization {
                 arrow_list_msg.markers.push_back(arrow_msg);
                 arrow_msg.id += 1;
             }
-            publisher_map_[topic].publish(arrow_list_msg);
+            pub->publish(arrow_list_msg);
         }
 
         template <class TOPIC>
         //
         void visualize_bounding_box(const Eigen::Vector3d& box_min, const Eigen::Vector3d& box_max,
                                     const TOPIC& topic, const Color& color, const double size_x = 0.1) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker clear_previous_msg;
-            visualization_msgs::MarkerArray mkrarr;
-            clear_previous_msg.action = visualization_msgs::Marker::DELETEALL;
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker clear_previous_msg;
+            visualization_msgs::msg::MarkerArray mkrarr;
+            clear_previous_msg.header.frame_id = frame_id_;
+            clear_previous_msg.action = visualization_msgs::msg::Marker::DELETEALL;
             mkrarr.markers.push_back(clear_previous_msg);
             Eigen::Vector3d size = (box_max - box_min) / 2;
             Eigen::Vector3d vis_pos_world = (box_min + box_max) / 2;
@@ -447,18 +439,18 @@ namespace visualization {
             double hight = size.z();
             //Publish Bounding box
             int id = 0;
-            visualization_msgs::Marker line_strip;
-            line_strip.header.stamp = ros::Time::now();
-            line_strip.header.frame_id = "world";
-            line_strip.action = visualization_msgs::Marker::ADD;
+            visualization_msgs::msg::Marker line_strip;
+            line_strip.header.stamp = nh_->now();
+            line_strip.header.frame_id = frame_id_;
+            line_strip.action = visualization_msgs::msg::Marker::ADD;
             line_strip.ns = topic;
             line_strip.pose.orientation.w = 1.0;
             line_strip.id = id++; //unique id, useful when multiple markers exist.
-            line_strip.type = visualization_msgs::Marker::LINE_STRIP; //marker type
+            line_strip.type = visualization_msgs::msg::Marker::LINE_STRIP; //marker type
             line_strip.scale.x = size_x;
             setMarkerColor(line_strip, color);
             line_strip.color.a = 1.0; //不透明度，设0则全透明
-            geometry_msgs::Point p[8];
+            geometry_msgs::msg::Point p[8];
 
             //vis_pos_world是目标物的坐标
             p[0].x = vis_pos_world(0) - width;
@@ -500,7 +492,7 @@ namespace visualization {
             line_strip.points.push_back(p[7]);
             line_strip.points.push_back(p[4]);
             mkrarr.markers.push_back(line_strip);
-            publisher_map_[topic].publish(mkrarr);
+            pub->publish(mkrarr);
         }
 
         template <class TRAJ, class TOPIC>
@@ -523,29 +515,23 @@ namespace visualization {
         // TRAJLIST: std::vector<TRAJ>
         void visualize_traj_list(const TRAJLIST& traj_list, const TOPIC& topic,
                                  const Color color = blue, double scale = 0.1) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker clear_previous_msg;
-            clear_previous_msg.action = visualization_msgs::Marker::DELETEALL;
-            visualization_msgs::Marker path_msg;
-            path_msg.type = visualization_msgs::Marker::LINE_STRIP;
-            path_msg.action = visualization_msgs::Marker::ADD;
-            path_msg.header.frame_id = "world";
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker clear_previous_msg;
+            clear_previous_msg.header.frame_id = frame_id_;
+            clear_previous_msg.action = visualization_msgs::msg::Marker::DELETEALL;
+            visualization_msgs::msg::Marker path_msg;
+            path_msg.type = visualization_msgs::msg::Marker::LINE_STRIP;
+            path_msg.action = visualization_msgs::msg::Marker::ADD;
+            path_msg.header.frame_id = frame_id_;
             path_msg.id = 0;
             setMarkerPose(path_msg, 0, 0, 0);
             setMarkerScale(path_msg, scale, scale, scale);
-            visualization_msgs::MarkerArray path_list_msg;
+            visualization_msgs::msg::MarkerArray path_list_msg;
             path_list_msg.markers.reserve(1 + traj_list.size());
             path_list_msg.markers.push_back(clear_previous_msg);
             double a_step = 0.8 / traj_list.size();
             double a = 1.0;
-            geometry_msgs::Point p_msg;
+            geometry_msgs::msg::Point p_msg;
             for (const auto& traj : traj_list) {
                 setMarkerColor(path_msg, color, a);
                 // a = a + a_step;
@@ -560,31 +546,25 @@ namespace visualization {
                 path_list_msg.markers.push_back(path_msg);
                 path_msg.id += 1;
             }
-            publisher_map_[topic].publish(path_list_msg);
+            pub->publish(path_list_msg);
         }
 
         template <class PATHLIST, class TOPIC>
         // PATHLIST: std::vector<PATH>
         void visualize_path_list(const PATHLIST& path_list, const TOPIC& topic,
                                  const Color color = steelblue, double scale = 0.1) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub =
-                    nh_.advertise<visualization_msgs::MarkerArray>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = "MarkerArray";
-                ros::Duration(0.1).sleep();
-            }
-            visualization_msgs::Marker clear_previous_msg;
-            clear_previous_msg.action = visualization_msgs::Marker::DELETEALL;
-            visualization_msgs::Marker path_msg;
-            path_msg.type = visualization_msgs::Marker::LINE_STRIP;
-            path_msg.action = visualization_msgs::Marker::ADD;
-            path_msg.header.frame_id = "world";
+            auto pub = getPublisher<visualization_msgs::msg::MarkerArray>(topic, "MarkerArray");
+            visualization_msgs::msg::Marker clear_previous_msg;
+            clear_previous_msg.header.frame_id = frame_id_;
+            clear_previous_msg.action = visualization_msgs::msg::Marker::DELETEALL;
+            visualization_msgs::msg::Marker path_msg;
+            path_msg.type = visualization_msgs::msg::Marker::LINE_STRIP;
+            path_msg.action = visualization_msgs::msg::Marker::ADD;
+            path_msg.header.frame_id = frame_id_;
             path_msg.id = 0;
             setMarkerPose(path_msg, 0, 0, 0);
             setMarkerScale(path_msg, scale, scale, scale);
-            visualization_msgs::MarkerArray path_list_msg;
+            visualization_msgs::msg::MarkerArray path_list_msg;
             path_list_msg.markers.reserve(1 + path_list.size());
             path_list_msg.markers.push_back(clear_previous_msg);
             setMarkerColor(path_msg, color);
@@ -598,18 +578,12 @@ namespace visualization {
                 path_list_msg.markers.push_back(path_msg);
                 path_msg.id += 1;
             }
-            publisher_map_[topic].publish(path_list_msg);
+            pub->publish(path_list_msg);
         }
 
         template <class TOPIC_TYPE, class TOPIC>
         void registe(const TOPIC& topic) {
-            auto got = publisher_map_.find(topic);
-            if (got == publisher_map_.end()) {
-                ros::Publisher pub = nh_.advertise<TOPIC_TYPE>(topic, 10);
-                publisher_map_[topic] = pub;
-                type_map_[topic] = typeid(TOPIC_TYPE).name();
-                ros::Duration(0.1).sleep();
-            }
+            getPublisher<TOPIC_TYPE>(topic, typeid(TOPIC_TYPE).name());
         }
     };
 } // namespace visualization

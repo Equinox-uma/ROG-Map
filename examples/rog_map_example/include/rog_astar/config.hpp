@@ -1,7 +1,9 @@
 #ifndef ROG_ASTAR_CONFIG_HPP
 #define ROG_ASTAR_CONFIG_HPP
 
-#include <ros/ros.h>
+#include <rog_map/rog_map.h>
+#include <utils/param_loader.hpp>
+
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
@@ -13,56 +15,14 @@ namespace rog_astar {
     typedef pcl::PointXYZINormal PclPoint;
     typedef pcl::PointCloud<PclPoint> PointCloud;
 
-
-
+    /**
+     * A* parameters. In ROS2 they live in the node's parameter namespace
+     * "astar", i.e. the ROS1 parameter "astar/map_voxel_num" becomes
+     * "astar.map_voxel_num".
+     */
     class Config {
     private:
-        ros::NodeHandle nh_;
-
-        template<class T>
-        bool LoadParam(string param_name, T &param_value, T default_value = T{}, bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                std::cout << param_value << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                std::cout << param_value << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
-
-        template<class T>
-        bool LoadParam(string param_name, vector<T> &param_value, vector<T> default_value = vector<T>{},
-                       bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
+        rog_map::ParamLoader param_loader_;
 
     public:
         bool visualize_process_en;
@@ -73,25 +33,35 @@ namespace rog_astar {
         Vec3f example_start;
         Vec3f example_goal;
 
-        Config(const ros::NodeHandle & nh) : nh_(nh){
-            vector<int> vox;
-            LoadParam( "astar/visualize_process_en", visualize_process_en, false);
-            LoadParam("astar/map_voxel_num", vox, vox);
-            if(vox.size() == 3) {
+        explicit Config(const rclcpp::Node::SharedPtr &nh)
+                : param_loader_(nh, "astar"),
+                  visualize_process_en(false), allow_diag(false),
+                  map_voxel_num(200, 200, 100), map_size_i(100, 100, 50), heu_type(0),
+                  example_start(-10.0, -10.0, 1.0), example_goal(10.0, 10.0, 1.0) {
+            param_loader_.load("visualize_process_en", visualize_process_en, false);
+
+            vector<int> vox{200, 200, 100};
+            param_loader_.load("map_voxel_num", vox, vox);
+            if (vox.size() == 3) {
                 map_voxel_num = Vec3i(vox[0], vox[1], vox[2]);
                 vox.clear();
+            } else {
+                RCLCPP_WARN(nh->get_logger(), "[A*] astar.map_voxel_num should have 3 elements, using default");
             }
-            LoadParam( "astar/allow_diag", allow_diag, false);
-            LoadParam( "astar/heu_type", heu_type, 0);
+
+            param_loader_.load("allow_diag", allow_diag, false);
+            param_loader_.load("heu_type", heu_type, 0);
 
             vector<double> tmp;
-            LoadParam("astar/example_start",tmp,tmp);
-            if(tmp.size() == 3) {
+            tmp = {example_start(0), example_start(1), example_start(2)};
+            param_loader_.load("example_start", tmp, tmp);
+            if (tmp.size() == 3) {
                 example_start = Vec3f(tmp[0], tmp[1], tmp[2]);
                 tmp.clear();
             }
-            LoadParam("astar/example_goal",tmp,tmp);
-            if(tmp.size() == 3) {
+            tmp = {example_goal(0), example_goal(1), example_goal(2)};
+            param_loader_.load("example_goal", tmp, tmp);
+            if (tmp.size() == 3) {
                 example_goal = Vec3f(tmp[0], tmp[1], tmp[2]);
                 tmp.clear();
             }
@@ -99,10 +69,7 @@ namespace rog_astar {
             map_size_i = map_voxel_num / 2;
             map_voxel_num = map_size_i * 2 + rog_map::Vec3i::Constant(1);
         }
-
     };
-
-
 }
 
 #endif

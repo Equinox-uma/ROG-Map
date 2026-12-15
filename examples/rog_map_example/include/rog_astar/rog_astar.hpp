@@ -10,6 +10,9 @@
 #include "rog_astar/types.hpp"
 #include "memory"
 #include "utils/visualization.hpp"
+
+#include <chrono>
+#include <thread>
 #define PRINT_CURRENT_LOCATION() std::cout << "Function: " << __FUNCTION__ << ", Line: " << __LINE__ << std::endl;
 
 namespace rog_astar {
@@ -21,7 +24,7 @@ namespace rog_astar {
     class AStar {
     private:
         rog_map::ROGMap::Ptr map_ptr_;
-        ros::NodeHandle nh_;
+        rclcpp::Node::SharedPtr nh_;
         rog_astar::Config cfg_;
         std::shared_ptr<visualization::Visualization> vis_ptr_;
         vector<GridNodePtr> grid_node_buffer_;
@@ -54,10 +57,11 @@ namespace rog_astar {
         }
 
 
-        AStar(const ros::NodeHandle& nh,
+        AStar(const rclcpp::Node::SharedPtr &nh,
               const rog_map::ROGMap::Ptr& map_ptr) : nh_(nh), cfg_(nh) {
             map_ptr_ = map_ptr;
             vis_ptr_ = std::make_shared<visualization::Visualization>(nh_);
+            vis_ptr_->setFrameId(map_ptr->getFrameId());
             int map_buffer_size = cfg_.map_voxel_num(0) * cfg_.map_voxel_num(1) * cfg_.map_voxel_num(2);
             grid_node_buffer_.resize(map_buffer_size);
             for (size_t i = 0; i < grid_node_buffer_.size(); i++) {
@@ -84,11 +88,11 @@ namespace rog_astar {
             vis_ptr_->visualize_a_ball(ps_.goal, 0.2, "goal", visualization::Color::green, 1);
 
             if (!isStateValid(ps_.start)) {
-                ROS_ERROR("[A*]: Start pos collide or out of bound");
+                RCLCPP_ERROR(nh_->get_logger(), "[A*]: Start pos collide or out of bound");
                 return false;
             }
             if (!isStateValid(ps_.goal)) {
-                ROS_ERROR("[A*]: Goal pos collide or out of bound");
+                RCLCPP_ERROR(nh_->get_logger(), "[A*]: Goal pos collide or out of bound");
                 return false;
             }
 
@@ -116,9 +120,9 @@ namespace rog_astar {
                                                  0.1);
             }
 
-            ROS_INFO("[RRT*]: RRT starts planning a path");
-            ROS_INFO("\tStart at: %f, %f, %f", ps_.start(0), ps_.start(1), ps_.start(2));
-            ROS_INFO("\tGoal at: %f, %f, %f", ps_.goal(0), ps_.goal(1), ps_.goal(2));
+            RCLCPP_INFO(nh_->get_logger(), "[RRT*]: RRT starts planning a path");
+            RCLCPP_INFO(nh_->get_logger(), "\tStart at: %f, %f, %f", ps_.start(0), ps_.start(1), ps_.start(2));
+            RCLCPP_INFO(nh_->get_logger(), "\tGoal at: %f, %f, %f", ps_.goal(0), ps_.goal(1), ps_.goal(2));
 
             return astar_search();
         }
@@ -155,6 +159,7 @@ namespace rog_astar {
                     return map_ptr_->isKnownFree(pos);
                 }
             }
+            return false;
         }
 
         bool decodeFlage(const int& flag) {
@@ -211,7 +216,7 @@ namespace rog_astar {
                 return tie_breaker_ * (node2->id_g - node1->id_g).norm();
             }
             default: {
-                ROS_ERROR(" -- [A*] Wrong hue type");
+                RCLCPP_ERROR(nh_->get_logger(), " -- [A*] Wrong hue type");
                 return 0;
             }
             }
@@ -220,9 +225,8 @@ namespace rog_astar {
         bool astar_search() {
             final_path_.clear();
             vis_ptr_->visualize_path(final_path_, "astar_final_path");
-            ros::Time time_1 = ros::Time::now();
+            const rclcpp::Time time_1 = rclcpp::Clock(RCL_ROS_TIME).now();
             ++rounds_;
-            rog_map::GridType start_pt_type, end_pt_type;
 
             /// 2) Switch both start and end point to local map
             rog_map::Vec3i start_idx, end_idx;
@@ -268,7 +272,7 @@ namespace rog_astar {
                     expand_points.push_back(local_pt);
                     if (expand_points.size() % 100 == 0) {
                         vis_ptr_->visualize_pointcloud(expand_points, "astar_expanded");
-                        ros::Duration(0.01).sleep();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
                 }
                 if (current->id_g(0) == endPtr->id_g(0) &&
@@ -349,15 +353,15 @@ namespace rog_astar {
                                 neighborPtr->total_score = distance_score + heu_score;
                             }
                         }
-                ros::Time time_2 = ros::Time::now();
-                if (!cfg_.visualize_process_en && (time_2 - time_1).toSec() > ps_.max_time) {
-                    ROS_WARN("Failed in A star path searching !!! %lf seconds time limit exceeded.", ps_.max_time);
+                const rclcpp::Time time_2 = rclcpp::Clock(RCL_ROS_TIME).now();
+                if (!cfg_.visualize_process_en && (time_2 - time_1).seconds() > ps_.max_time) {
+                    RCLCPP_WARN(nh_->get_logger(), "Failed in A star path searching !!! %lf seconds time limit exceeded.", ps_.max_time);
                     return false;
                 }
             }
-            ros::Time time_2 = ros::Time::now();
-            if ((time_2 - time_1).toSec() > ps_.max_time) {
-                ROS_WARN("Time consume in A star path finding is %.3fs, iter=%d", (time_2 - time_1).toSec(),
+            const rclcpp::Time time_2 = rclcpp::Clock(RCL_ROS_TIME).now();
+            if ((time_2 - time_1).seconds() > ps_.max_time) {
+                RCLCPP_WARN(nh_->get_logger(), "Time consume in A star path finding is %.3fs, iter=%d", (time_2 - time_1).seconds(),
                          num_iter);
                 return false;
             }

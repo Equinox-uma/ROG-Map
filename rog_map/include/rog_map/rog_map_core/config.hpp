@@ -24,6 +24,7 @@
 #pragma once
 
 #include <utils/common_lib.hpp>
+#include <utils/param_loader.hpp>
 
 namespace rog_map {
     using std::string;
@@ -32,68 +33,29 @@ namespace rog_map {
     typedef pcl::PointXYZINormal PclPoint;
     typedef pcl::PointCloud<PclPoint> PointCloud;
 
+#define ROG_CONFIG_ERROR(msg) do { \
+        std::cerr << RED << " -- [ROG Config] " << msg << RESET << std::endl; \
+    } while (0)
 
     class Config {
     private:
-        template<class T>
-        bool LoadParam(string param_name, T &param_value, T default_value = T{}, bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                std::cout << param_value << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                std::cout << param_value << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
-
-        template<class T>
-        bool LoadParam(string param_name, vector<T> &param_value, vector<T> default_value = vector<T>{},
-                       bool required = false) {
-            if (nh_.getParam(param_name, param_value)) {
-                printf("\033[0;32m Load param %s succes: \033[0;0m", (nh_.getNamespace() + "/" + param_name).c_str());
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                return true;
-            } else {
-                printf("\033[0;33m Load param %s failed, use default value: \033[0;0m",
-                       (nh_.getNamespace() + "/" + param_name).c_str());
-                param_value = default_value;
-                for (size_t i = 0; i < param_value.size(); i++) {
-                    std::cout << param_value[i] << " ";
-                }
-                std::cout << std::endl;
-                if (required) {
-                    throw std::invalid_argument(
-                            string("Required param " + (nh_.getNamespace() + "/" + param_name) + " not found"));
-                }
-                return false;
-            }
-        }
 
     public:
         Config(){};
 
-        Config(const ros::NodeHandle &nh,
-               const string &name_space = "rog_map") : nh_(nh) {
-            std::cout<<" -- [ROG Config] Current namespace: "<< nh_.getNamespace()<<std::endl;
-            LoadParam(name_space + "/esdf/resolution", esdf_resolution, 0.2);
-            LoadParam(name_space + "/esdf/enable", esdf_en, false);
+        Config(const rclcpp::Node::SharedPtr &nh,
+               const string &name_space = "rog_map") : param_loader_(nh, name_space) {
+            std::cout << " -- [ROG Config] Current parameter namespace: "
+                      << param_loader_.nameSpace() << " (node: " << nh->get_fully_qualified_name()
+                      << ")" << std::endl;
+            param_loader_.load("esdf.resolution", esdf_resolution, 0.2);
+            param_loader_.load("esdf.enable", esdf_en, false);
             vector<double> temp_esdf_update_box;
-            LoadParam(name_space + "/esdf/local_update_box", temp_esdf_update_box, temp_esdf_update_box);
+            param_loader_.load("esdf.local_update_box", temp_esdf_update_box, temp_esdf_update_box);
 
             if (esdf_en) {
                 if (temp_esdf_update_box.size() != 3) {
-                    ROS_ERROR("Fix map origin size is not 3!");
+                    ROG_CONFIG_ERROR("Fix map origin size is not 3!");
                     exit(-1);
                 } else {
                     esdf_local_update_box = Vec3f(temp_esdf_update_box[0], temp_esdf_update_box[1],
@@ -102,41 +64,41 @@ namespace rog_map {
             }
 
 
-            LoadParam(name_space + "/load_pcd_en", load_pcd_en, false);
+            param_loader_.load("load_pcd_en", load_pcd_en, false);
             if (load_pcd_en) {
-                LoadParam(name_space + "/pcd_name", pcd_name, string("map.pcd"));
+                param_loader_.load("pcd_name", pcd_name, string("map.pcd"));
             }
 
-            LoadParam(name_space + "/map_sliding/enable", map_sliding_en, true);
-            LoadParam(name_space + "/map_sliding/threshold", map_sliding_thresh, -1.0);
+            param_loader_.load("map_sliding.enable", map_sliding_en, true);
+            param_loader_.load("map_sliding.threshold", map_sliding_thresh, -1.0);
 
             vector<double> temp_fix_origin;
-            LoadParam(name_space + "/fix_map_origin", temp_fix_origin, vector<double>{0, 0, 0});
+            param_loader_.load("fix_map_origin", temp_fix_origin, vector<double>{0, 0, 0});
             if (temp_fix_origin.size() != 3) {
-                ROS_ERROR("Fix map origin size is not 3!");
+                ROG_CONFIG_ERROR("Fix map origin size is not 3!");
                 exit(-1);
             } else {
                 fix_map_origin = Vec3f(temp_fix_origin[0], temp_fix_origin[1], temp_fix_origin[2]);
             }
 
-            LoadParam(name_space + "/frontier_extraction_en", frontier_extraction_en, false);
+            param_loader_.load("frontier_extraction_en", frontier_extraction_en, false);
 
-            LoadParam(name_space + "/ros_callback/enable", ros_callback_en, false);
-            LoadParam(name_space + "/ros_callback/cloud_topic", cloud_topic, string("/cloud_registered"));
-            LoadParam(name_space + "/ros_callback/odom_topic", odom_topic, string("/lidar_slam/odom"));
-            LoadParam(name_space + "/ros_callback/odom_timeout", odom_timeout, 0.05);
+            param_loader_.load("ros_callback.enable", ros_callback_en, false);
+            param_loader_.load("ros_callback.cloud_topic", cloud_topic, string("/cloud_registered"));
+            param_loader_.load("ros_callback.odom_topic", odom_topic, string("/lidar_slam/odom"));
+            param_loader_.load("ros_callback.odom_timeout", odom_timeout, 0.05);
 
 
-            LoadParam(name_space + "/visualization/enable", visualization_en, false);
-            LoadParam(name_space + "/visualization/use_dynamic_reconfigure", use_dynamic_reconfigure, false);
-            LoadParam(name_space + "/visualization/pub_unknown_map_en", pub_unknown_map_en, false);
-            LoadParam(name_space + "/visualization/frame_id", frame_id, string("world"));
-            LoadParam(name_space + "/visualization/time_rate", viz_time_rate, 0.0);
-            LoadParam(name_space + "/visualization/frame_rate", viz_frame_rate, 0);
+            param_loader_.load("visualization.enable", visualization_en, false);
+            param_loader_.load("visualization.use_dynamic_reconfigure", use_dynamic_reconfigure, false);
+            param_loader_.load("visualization.pub_unknown_map_en", pub_unknown_map_en, false);
+            param_loader_.load("visualization.frame_id", frame_id, string("world"));
+            param_loader_.load("visualization.time_rate", viz_time_rate, 0.0);
+            param_loader_.load("visualization.frame_rate", viz_frame_rate, 0);
             vector<double> temp_vis_range;
-            LoadParam(name_space + "/visualization/range", temp_vis_range, vector<double>{0, 0, 0});
+            param_loader_.load("visualization.range", temp_vis_range, vector<double>{0, 0, 0});
             if (temp_vis_range.size() != 3) {
-                ROS_ERROR("Visualization range size is not 3!");
+                ROG_CONFIG_ERROR("Visualization range size is not 3!");
                 exit(-1);
             } else {
                 visualization_range = Vec3f(temp_vis_range[0], temp_vis_range[1], temp_vis_range[2]);
@@ -148,11 +110,11 @@ namespace rog_map {
             }
 
 
-            LoadParam(name_space + "/resolution", resolution, 0.1);
-            LoadParam(name_space + "/inflation_resolution", inflation_resolution, 0.1);
+            param_loader_.load("resolution", resolution, 0.1);
+            param_loader_.load("inflation_resolution", inflation_resolution, 0.1);
             /// Resize the map to ease indexing
             if (resolution > inflation_resolution) {
-                ROS_ERROR("The inflation resolution should be equal or larger than the resolution!");
+                ROG_CONFIG_ERROR("The inflation resolution should be equal or larger than the resolution!");
                 exit(-1);
             }
 //    int scale = floor(inflation_resolution / resolution / 2);
@@ -161,22 +123,22 @@ namespace rog_map {
 
 
             /* For unk inflation */
-            LoadParam(name_space + "/unk_inflation_en", unk_inflation_en, false);
-            LoadParam(name_space + "/unk_inflation_step", unk_inflation_step, 1);
+            param_loader_.load("unk_inflation_en", unk_inflation_en, false);
+            param_loader_.load("unk_inflation_step", unk_inflation_step, 1);
 
-            LoadParam(name_space + "/inflation_step", inflation_step, 1);
-            LoadParam(name_space + "/intensity_thresh", intensity_thresh, -1);
+            param_loader_.load("inflation_step", inflation_step, 1);
+            param_loader_.load("intensity_thresh", intensity_thresh, -1);
 
             vector<double> temp_map_size;
-            LoadParam(name_space + "/map_size", temp_map_size, vector<double>{10, 10, 0});
+            param_loader_.load("map_size", temp_map_size, vector<double>{10, 10, 0});
             if (temp_map_size.size() != 3) {
-                ROS_ERROR("Map size dimension is not 3!");
+                ROG_CONFIG_ERROR("Map size dimension is not 3!");
                 exit(-1);
             }
             map_size_d = Vec3f(temp_map_size[0], temp_map_size[1], temp_map_size[2]);
 
 
-            LoadParam(name_space + "/point_filt_num", point_filt_num, 2);
+            param_loader_.load("point_filt_num", point_filt_num, 2);
             if (point_filt_num <= 0) {
                 std::cout << RED << " -- [ROG] point_filt_num should be larger or equal than 1, it is set to 1 now."
                           << RESET << std::endl;
@@ -185,26 +147,25 @@ namespace rog_map {
 
 
             // raycasting
-            LoadParam(name_space + "/raycasting/enable", raycasting_en, true);
-            LoadParam(name_space + "/raycasting/batch_update_size", batch_update_size, 1);
+            param_loader_.load("raycasting.enable", raycasting_en, true);
+            param_loader_.load("raycasting.batch_update_size", batch_update_size, 1);
             if (batch_update_size <= 0) {
                 std::cout << RED << " -- [ROG] batch_update_size should be larger or equal than 1, it is set to 1 now."
                           << RESET << std::endl;
                 batch_update_size = 1;
             }
-            LoadParam(name_space + "/raycasting/unk_thresh", unk_thresh, 0.70);
-            LoadParam(name_space + "/raycasting/p_hit", p_hit, 0.70f);
-            LoadParam(name_space + "/raycasting/p_miss", p_miss, 0.70f);
-            LoadParam(name_space + "/raycasting/p_min", p_min, 0.12f);
-            LoadParam(name_space + "/raycasting/p_max", p_max, 0.97f);
-            LoadParam(name_space + "/raycasting/p_occ", p_occ, 0.80f);
-            LoadParam(name_space + "/raycasting/p_free", p_free, 0.30f);
-            LoadParam(name_space + "/raycasting/p_free", p_free, 0.30f);
+            param_loader_.load("raycasting.unk_thresh", unk_thresh, 0.70);
+            param_loader_.load("raycasting.p_hit", p_hit, 0.70f);
+            param_loader_.load("raycasting.p_miss", p_miss, 0.70f);
+            param_loader_.load("raycasting.p_min", p_min, 0.12f);
+            param_loader_.load("raycasting.p_max", p_max, 0.97f);
+            param_loader_.load("raycasting.p_occ", p_occ, 0.80f);
+            param_loader_.load("raycasting.p_free", p_free, 0.30f);
 
             vector<double> temp_ray_range;
-            LoadParam(name_space + "/raycasting/ray_range", temp_ray_range, vector<double>{0.3, 10});
+            param_loader_.load("raycasting.ray_range", temp_ray_range, vector<double>{0.3, 10});
             if (temp_ray_range.size() != 2) {
-                ROS_ERROR("Ray range size is not 2!");
+                ROG_CONFIG_ERROR("Ray range size is not 2!");
                 exit(-1);
             }
             raycast_range_min = temp_ray_range[0];
@@ -212,16 +173,16 @@ namespace rog_map {
             sqr_raycast_range_max = raycast_range_max * raycast_range_max;
             sqr_raycast_range_min = raycast_range_min * raycast_range_min;
             vector<double> update_box;
-            LoadParam(name_space + "/raycasting/local_update_box", update_box, vector<double>{999, 999, 999});
+            param_loader_.load("raycasting.local_update_box", update_box, vector<double>{999, 999, 999});
             if (update_box.size() != 3) {
-                ROS_ERROR("Update box size is not 3!");
+                ROG_CONFIG_ERROR("Update box size is not 3!");
                 exit(-1);
             }
             local_update_box_d = Vec3f(update_box[0], update_box[1], update_box[2]);
 
 
-            LoadParam(name_space + "/virtual_ground_height", virtual_ground_height, -0.1);
-            LoadParam(name_space + "/virtual_ceil_height", virtual_ceil_height, -0.1);
+            param_loader_.load("virtual_ground_height", virtual_ground_height, -0.1);
+            param_loader_.load("virtual_ceil_height", virtual_ceil_height, -0.1);
 
             resetMapSize();
 
@@ -382,7 +343,7 @@ namespace rog_map {
         }
 
 
-        ros::NodeHandle nh_;
+        ParamLoader param_loader_{nullptr};
 
     };
 

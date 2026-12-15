@@ -29,6 +29,12 @@ OF SUCH DAMAGE.
 #include "utils/visualization.hpp"
 #include "utils/kdtree.h"
 #include "memory"
+
+#include <rclcpp/rclcpp.hpp>
+
+#include <chrono>
+#include <thread>
+
 #define PRINT_CURRENT_LOCATION() std::cout << "Function: " << __FUNCTION__ << ", Line: " << __LINE__ << std::endl;
 
 namespace rog_rrt {
@@ -45,7 +51,7 @@ namespace rog_rrt {
     class RRTStar {
     private:
         rog_map::ROGMap::Ptr map_ptr_;
-        ros::NodeHandle nh_;
+        rclcpp::Node::SharedPtr nh_;
         rog_rrt::Config cfg_;
 
         BiasSampler sampler_;
@@ -92,7 +98,7 @@ namespace rog_rrt {
         }
 
 
-        RRTStar(const ros::NodeHandle& nh,
+        RRTStar(const rclcpp::Node::SharedPtr &nh,
                 const rog_map::ROGMap::Ptr& map_ptr) : nh_(nh), cfg_(nh) {
             map_ptr_ = map_ptr;
 
@@ -102,9 +108,9 @@ namespace rog_rrt {
 
             sampler_.setSamplingRange(rog_center, rog_map_range);
 
-            ROS_INFO("Set map origin: %f, %f, %f", map_ptr_->getLocalMapOrigin()(0), map_ptr_->getLocalMapOrigin()(1),
+            RCLCPP_INFO(nh_->get_logger(), "Set map origin: %f, %f, %f", map_ptr_->getLocalMapOrigin()(0), map_ptr_->getLocalMapOrigin()(1),
                      map_ptr_->getLocalMapOrigin()(2));
-            ROS_INFO("Set map size: %f, %f, %f", map_ptr_->getLocalMapSize()(0), map_ptr_->getLocalMapSize()(1),
+            RCLCPP_INFO(nh_->get_logger(), "Set map size: %f, %f, %f", map_ptr_->getLocalMapSize()(0), map_ptr_->getLocalMapSize()(1),
                      map_ptr_->getLocalMapSize()(2));
 
             valid_tree_node_nums_ = 0;
@@ -114,6 +120,7 @@ namespace rog_rrt {
             }
 
             vis_ptr_ = std::make_shared<visualization::Visualization>(nh_);
+            vis_ptr_->setFrameId(map_ptr->getFrameId());
         }
 
         ~RRTStar() {};
@@ -133,11 +140,11 @@ namespace rog_rrt {
             reset();
 
             if (!isStateValid(ps_.start)) {
-                ROS_ERROR("[RRT*]: Start pos collide or out of bound");
+                RCLCPP_ERROR(nh_->get_logger(), "[RRT*]: Start pos collide or out of bound");
                 return false;
             }
             if (!isStateValid(ps_.goal)) {
-                ROS_ERROR("[RRT*]: Goal pos collide or out of bound");
+                RCLCPP_ERROR(nh_->get_logger(), "[RRT*]: Goal pos collide or out of bound");
                 return false;
             }
             /* construct start and goal nodes */
@@ -149,16 +156,16 @@ namespace rog_rrt {
             goal_node_->cost_from_start = DBL_MAX; // important
             valid_tree_node_nums_ = 2; // put start and goal in tree
 
-            ROS_INFO("[RRT*]: RRT starts planning a path");
-            ROS_INFO("\tStart at: %f, %f, %f", ps_.start(0), ps_.start(1), ps_.start(2));
-            ROS_INFO("\tGoal at: %f, %f, %f", ps_.goal(0), ps_.goal(1), ps_.goal(2));
+            RCLCPP_INFO(nh_->get_logger(), "[RRT*]: RRT starts planning a path");
+            RCLCPP_INFO(nh_->get_logger(), "\tStart at: %f, %f, %f", ps_.start(0), ps_.start(1), ps_.start(2));
+            RCLCPP_INFO(nh_->get_logger(), "\tGoal at: %f, %f, %f", ps_.goal(0), ps_.goal(1), ps_.goal(2));
 
             sampler_.reset(); // !important
             if (cfg_.use_informed_sampling) {
                 calInformedSet(10000000000.0, ps_.start, ps_.goal, scale_, trans_, rot_);
                 sampler_.setInformedTransRot(trans_, rot_);
             }
-            ROS_INFO("\tCompute informed set done.");
+            RCLCPP_INFO(nh_->get_logger(), "\tCompute informed set done.");
             return rrt_star(ps_.start, ps_.goal);
         }
 
@@ -207,6 +214,7 @@ namespace rog_rrt {
                     return map_ptr_->isKnownFree(pos);
                 }
             }
+            return false;
         }
 
         bool isSegmentValid(const Vec3f& p1, const Vec3f& p2) {
@@ -285,7 +293,7 @@ namespace rog_rrt {
         }
 
         bool rrt_star(const Eigen::Vector3d& s, const Eigen::Vector3d& g) {
-            ros::Time rrt_start_time = ros::Time::now();
+            rclcpp::Time rrt_start_time = nh_->now();
             bool goal_found = false;
             double c_square = (g - s).squaredNorm() / 4.0;
 
@@ -300,7 +308,7 @@ namespace rog_rrt {
             for (idx = 0;
                  (cfg_.visualize_process_en
                       ? true
-                      : (ros::Time::now() - rrt_start_time).toSec() < ps_.max_time) &&
+                      : (nh_->now() - rrt_start_time).seconds() < ps_.max_time) &&
                  valid_tree_node_nums_ < cfg_.max_tree_node_nums; ++idx) {
                 /* biased random sampling */
                 Eigen::Vector3d x_rand;
@@ -312,7 +320,7 @@ namespace rog_rrt {
 
                 struct kdres* p_nearest = kd_nearest3(kd_tree, x_rand[0], x_rand[1], x_rand[2]);
                 if (p_nearest == nullptr) {
-                    ROS_ERROR("nearest query error");
+                    RCLCPP_ERROR(nh_->get_logger(), "nearest query error");
                     continue;
                 }
                 RRTNode3DPtr nearest_node = (RRTNode3DPtr)kd_res_item_data(p_nearest);
@@ -331,7 +339,7 @@ namespace rog_rrt {
                 struct kdres* nbr_set;
                 nbr_set = kd_nearest_range3(kd_tree, x_new[0], x_new[1], x_new[2], cfg_.search_radius);
                 if (nbr_set == nullptr) {
-                    ROS_ERROR("bkwd kd range query error");
+                    RCLCPP_ERROR(nh_->get_logger(), "bkwd kd range query error");
                     break;
                 }
 
@@ -403,15 +411,15 @@ namespace rog_rrt {
                     bool is_better_path = goal_node_->cost_from_start > dist_to_goal + new_node->cost_from_start;
                     if (is_connected2goal && is_better_path) {
                         if (!goal_found) {
-                            first_path_use_time_ = (ros::Time::now() - rrt_start_time).toSec();
-                            ROS_INFO("[RRT*]: First path found, cost: %f, time: %f",
+                            first_path_use_time_ = (nh_->now() - rrt_start_time).seconds();
+                            RCLCPP_INFO(nh_->get_logger(), "[RRT*]: First path found, cost: %f, time: %f",
                                      dist_to_goal + new_node->cost_from_start,
                                      first_path_use_time_);
                         }
                         else {
-                            ROS_INFO("[RRT*]: Find a better path, cost: %f, time: %f",
+                            RCLCPP_INFO(nh_->get_logger(), "[RRT*]: Find a better path, cost: %f, time: %f",
                                      dist_to_goal + new_node->cost_from_start,
-                                     (ros::Time::now() - rrt_start_time).toSec());
+                                     (nh_->now() - rrt_start_time).seconds());
                         }
                         goal_found = true;
                         changeNodeParent(goal_node_, new_node, dist_to_goal);
@@ -419,7 +427,7 @@ namespace rog_rrt {
                         fillPath(goal_node_, curr_best_path);
                         path_list_.emplace_back(curr_best_path);
                         solution_cost_time_pair_list_.emplace_back(goal_node_->cost_from_start,
-                                                                   (ros::Time::now() - rrt_start_time).toSec());
+                                                                   (nh_->now() - rrt_start_time).seconds());
                         vis_ptr_->visualize_path(curr_best_path, "rrt_star_final_path");
                         vis_ptr_->visualize_pointcloud(curr_best_path, "rrt_star_final_wpts");
                         if (cfg_.use_informed_sampling) {
@@ -478,7 +486,7 @@ namespace rog_rrt {
                                 fillPath(goal_node_, curr_best_path);
                                 path_list_.emplace_back(curr_best_path);
                                 solution_cost_time_pair_list_.emplace_back(goal_node_->cost_from_start,
-                                                                           (ros::Time::now() - rrt_start_time).toSec());
+                                                                           (nh_->now() - rrt_start_time).seconds());
                                 if (cfg_.visualize_process_en) {
                                     vis_ptr_->clearMarker("rrt_line");
                                     vis_ptr_->clearMarker("rrt_ball");
@@ -518,7 +526,7 @@ namespace rog_rrt {
                 }
                 /* end of rewire */
                 if (cfg_.visualize_process_en) {
-                    ros::Duration(0.0005).sleep();
+                    std::this_thread::sleep_for(std::chrono::duration<double>(0.0005));
                 }
             }
             /* end of sample once */
@@ -542,18 +550,18 @@ namespace rog_rrt {
                 vis_ptr_->visualize_pairline(edges, "tree_edges", visualization::Color::green, 0.1);
             }
             if (goal_found) {
-                final_path_use_time_ = (ros::Time::now() - rrt_start_time).toSec();
+                final_path_use_time_ = (nh_->now() - rrt_start_time).seconds();
                 fillPath(goal_node_, final_path_);
                 vis_ptr_->visualize_path(final_path_, "rrt_path");
-                ROS_INFO_STREAM("[RRT*]: first_path_use_time: " << first_path_use_time_ << ", length: "
+                RCLCPP_INFO_STREAM(nh_->get_logger(), "[RRT*]: first_path_use_time: " << first_path_use_time_ << ", length: "
                     << solution_cost_time_pair_list_.front().first);
             }
             else if (valid_tree_node_nums_ == cfg_.max_tree_node_nums) {
-                ROS_ERROR_STREAM(
+                RCLCPP_ERROR_STREAM(nh_->get_logger(),
                     "[RRT*]: NOT CONNECTED TO GOAL after " << cfg_.max_tree_node_nums << " nodes added to rrt-tree");
             }
             else {
-                ROS_ERROR_STREAM("[RRT*]: NOT CONNECTED TO GOAL after " << (ros::Time::now() - rrt_start_time).toSec()
+                RCLCPP_ERROR_STREAM(nh_->get_logger(), "[RRT*]: NOT CONNECTED TO GOAL after " << (nh_->now() - rrt_start_time).seconds()
                     << " seconds");
             }
             return goal_found;
@@ -613,4 +621,4 @@ namespace rog_rrt {
 }
 
 
-#endif //SRC_ROG_ASTAR_HPP
+#endif //SRC_ROG_RRT_HPP
